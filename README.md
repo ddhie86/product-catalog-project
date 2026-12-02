@@ -174,8 +174,7 @@ new accounts receive the default role.
 - Store production credentials in your deployment secret manager, not in source
   control or container images.
 
-## Copyright and usage restrictions
+## License
 
-Copyright (c) 2026 Dedy Setiawan. All Rights Reserved. This code is published
-solely for portfolio evaluation and may not be used, copied, or redistributed
-without prior written permission.
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file
+for the full license text.
