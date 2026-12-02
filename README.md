@@ -48,6 +48,38 @@ creates the permission and role tables, installs the default roles, and assigns
 existing admin accounts to **Super Admin**. The seed command also assigns the
 new initial account to **Super Admin**.
 
+### Google Drive product images
+
+Image uploads are optional; without Drive credentials, the API starts normally
+and the upload endpoint returns `503`. To enable uploads, enable the Google
+Drive API in a Google Cloud project, configure the OAuth consent screen for
+your Gmail account, and create an OAuth client suitable for a local desktop
+authorization flow. Add the client ID and secret to the untracked `.env`, then
+run:
+
+```bash
+make google-drive-auth
+```
+
+Open the printed URL in the Gmail account whose My Drive will store the images.
+The helper prints a refresh token and project-root folder ID; save both in
+`.env` as `GOOGLE_DRIVE_REFRESH_TOKEN` and `GOOGLE_DRIVE_ROOT_FOLDER_ID`, then
+restart the API. The helper uses the `drive.file` scope and creates or reuses
+`Product Catalog Project` in My Drive. The API lazily creates
+`product-images/products/{product-id}` and `product-images/categories`
+beneath that folder. OAuth credentials and refresh
+tokens must remain in `.env` or a secret manager; never put them in frontend
+variables or source control.
+
+The product form supports an ordered gallery with one main image; category
+management supports one image per category. Uploads accept JPEG, PNG, or WebP
+up to 5 MiB each. The main product image URL remains mirrored to
+`products.image_url`, while product detail returns the full gallery. When
+`GOOGLE_DRIVE_PUBLIC_IMAGES=true`, only each uploaded file is granted public
+reader access. Google Drive is not a CDN and can impose download and hotlink
+limits. Replaced/deleted files are removed after the database change; failed
+cleanup is persisted in a retry queue.
+
 ## API endpoints and permissions
 
 All `/admin` routes except login require a valid admin JWT. Management routes
@@ -60,8 +92,13 @@ frontend is not the security boundary.
 | GET | `/api/v1/admin/permissions` | JWT |
 | GET/POST | `/api/v1/admin/products` | `products:view` / `products:create` |
 | PUT/DELETE | `/api/v1/admin/products/:id` | `products:edit` / `products:delete` |
+| GET/POST | `/api/v1/admin/products/:id/images` | `products:view` / `products:edit` |
+| PATCH | `/api/v1/admin/products/:id/images/:imageId/main` | `products:edit` |
+| PATCH | `/api/v1/admin/products/:id/images/reorder` | `products:edit` |
+| DELETE | `/api/v1/admin/products/:id/images/:imageId` | `products:edit` |
 | GET/POST | `/api/v1/admin/categories` | `categories:view` / `categories:create` |
 | PUT/DELETE | `/api/v1/admin/categories/:id` | `categories:edit` / `categories:delete` |
+| PUT/DELETE | `/api/v1/admin/categories/:id/image` | `categories:edit` |
 | GET/POST | `/api/v1/admin/users` | `users:view` / `users:create` |
 | PUT/DELETE | `/api/v1/admin/users/:id` | `users:edit` / `users:delete` |
 | GET | `/api/v1/admin/roles` | `roles:view` or `users:assign_roles` |
@@ -137,8 +174,7 @@ new accounts receive the default role.
 - Store production credentials in your deployment secret manager, not in source
   control or container images.
 
-## Copyright and usage restrictions
+## License
 
-Copyright (c) 2026 Dedy Setiawan. All Rights Reserved. This code is published
-solely for portfolio evaluation and may not be used, copied, or redistributed
-without prior written permission.
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file
+for the full license text.

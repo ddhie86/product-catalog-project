@@ -4,27 +4,90 @@ package domain
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/google/uuid"
 )
 
 type Product struct {
-	ID          uuid.UUID  `json:"id"`
-	Name        string     `json:"name"`
-	SKU         string     `json:"sku"`
-	Description string     `json:"description"`
-	Price       float64    `json:"price"`
-	Stock       int        `json:"stock"`
-	CategoryID  *uuid.UUID `json:"category_id,omitempty"`
-	ImageURL    string     `json:"image_url"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID          uuid.UUID      `json:"id"`
+	Name        string         `json:"name"`
+	SKU         string         `json:"sku"`
+	Description string         `json:"description"`
+	Price       float64        `json:"price"`
+	Stock       int            `json:"stock"`
+	CategoryID  *uuid.UUID     `json:"category_id,omitempty"`
+	ImageURL    string         `json:"image_url"`
+	Images      []ProductImage `json:"images,omitempty"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
 type Category struct {
-	ID   uuid.UUID `json:"id"`
-	Name string    `json:"name"`
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	ImageURL    string    `json:"image_url,omitempty"`
+	DriveFileID string    `json:"-"`
+}
+
+type ProductImage struct {
+	ID          uuid.UUID `json:"id"`
+	ProductID   uuid.UUID `json:"product_id"`
+	DriveFileID string    `json:"drive_file_id"`
+	FileID      string    `json:"file_id,omitempty"`
+	Name        string    `json:"name,omitempty"`
+	ImageURL    string    `json:"image_url"`
+	IsMain      bool      `json:"is_main"`
+	SortOrder   int       `json:"sort_order"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type ProductImageUploadResult struct {
+	ImageURL   string    `json:"image_url"`
+	FileID     string    `json:"file_id"`
+	Name       string    `json:"name"`
+	CategoryID uuid.UUID `json:"category_id,omitempty"`
+}
+
+type ProductImageStorage interface {
+	UploadProductImage(ctx context.Context, productID uuid.UUID, content io.Reader, contentType, extension string) (ProductImageUploadResult, error)
+	UploadCategoryImage(ctx context.Context, categoryID uuid.UUID, content io.Reader, contentType, extension string) (ProductImageUploadResult, error)
+	Delete(ctx context.Context, fileID string) error
+}
+
+type ProductImageRepository interface {
+	ProductExists(ctx context.Context, id uuid.UUID) (bool, error)
+	ListProductImages(ctx context.Context, productID uuid.UUID) ([]ProductImage, error)
+	AddProductImage(ctx context.Context, image *ProductImage) error
+	SetProductImageMain(ctx context.Context, productID, imageID uuid.UUID) error
+	ReorderProductImages(ctx context.Context, productID uuid.UUID, imageIDs []uuid.UUID) error
+	DeleteProductImage(ctx context.Context, productID, imageID uuid.UUID) (*ProductImage, error)
+	CategoryExists(ctx context.Context, id uuid.UUID) (bool, error)
+	ReplaceCategoryImage(ctx context.Context, categoryID uuid.UUID, fileID, imageURL string) (string, error)
+	DeleteCategoryImage(ctx context.Context, categoryID uuid.UUID) (string, error)
+	QueueDriveFileCleanup(ctx context.Context, fileID string) error
+	PendingDriveFileCleanup(ctx context.Context, limit int) ([]string, error)
+	RetryDriveFileCleanup(ctx context.Context, fileID string) error
+	CompleteDriveFileCleanup(ctx context.Context, fileID string) error
+}
+
+type ProductImageUsecase interface {
+	ListProductImages(ctx context.Context, productID uuid.UUID) ([]ProductImage, error)
+	UploadProductImage(ctx context.Context, productID uuid.UUID, content io.Reader, contentType, extension string) (*ProductImage, error)
+	SetProductImageMain(ctx context.Context, productID, imageID uuid.UUID) error
+	ReorderProductImages(ctx context.Context, productID uuid.UUID, imageIDs []uuid.UUID) error
+	DeleteProductImage(ctx context.Context, productID, imageID uuid.UUID) error
+}
+
+type CategoryImageUsecase interface {
+	UploadCategoryImage(ctx context.Context, categoryID uuid.UUID, content io.Reader, contentType, extension string) (*ProductImageUploadResult, error)
+	DeleteCategoryImage(ctx context.Context, categoryID uuid.UUID) error
+}
+
+type ImageCleanupWorker interface {
+	RunCleanup(ctx context.Context, interval time.Duration)
 }
 
 // Sort options untuk katalog publik.

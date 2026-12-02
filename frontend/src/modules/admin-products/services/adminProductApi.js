@@ -21,3 +21,36 @@ export async function updateProduct(id, data) {
 export function deleteProduct(id) {
   return request({ method: 'delete', url: `/admin/products/${id}` });
 }
+
+export async function getProductImages(productId) {
+  const { data } = await request({ method: 'get', url: `/admin/products/${productId}/images` });
+  return data ?? [];
+}
+
+export async function uploadProductImage(productId, file, onUploadProgress) {
+  const formData = new FormData();
+  formData.append('file', file);
+  const res = await request({
+    method: 'post',
+    url: `/admin/products/${productId}/images`,
+    data: formData,
+    onUploadProgress,
+  });
+  return res.data;
+}
+
+export function setProductImageMain(productId, imageId) {
+  return request({ method: 'patch', url: `/admin/products/${productId}/images/${imageId}/main` });
+}
+
+export function reorderProductImages(productId, imageIds) {
+  return request({
+    method: 'patch',
+    url: `/admin/products/${productId}/images/reorder`,
+    data: { image_ids: imageIds },
+  });
+}
+
+export function deleteProductImage(productId, imageId) {
+  return request({ method: 'delete', url: `/admin/products/${productId}/images/${imageId}` });
+}

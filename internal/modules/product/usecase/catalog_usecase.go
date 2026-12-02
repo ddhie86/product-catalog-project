@@ -11,11 +11,16 @@ import (
 )
 
 type catalogUsecase struct {
-	repo domain.ProductRepository
+	repo      domain.ProductRepository
+	imageRepo domain.ProductImageRepository
 }
 
-func NewCatalogUsecase(repo domain.ProductRepository) domain.CatalogUsecase {
-	return &catalogUsecase{repo: repo}
+func NewCatalogUsecase(repo domain.ProductRepository, imageRepo ...domain.ProductImageRepository) domain.CatalogUsecase {
+	uc := &catalogUsecase{repo: repo}
+	if len(imageRepo) > 0 {
+		uc.imageRepo = imageRepo[0]
+	}
+	return uc
 }
 
 // FetchCatalog mengambil produk aktif dengan search, filter kategori, sorting & pagination.
@@ -26,7 +31,17 @@ func (u *catalogUsecase) FetchCatalog(ctx context.Context, f domain.CatalogFilte
 }
 
 func (u *catalogUsecase) GetProductDetail(ctx context.Context, id uuid.UUID) (*domain.Product, error) {
-	return u.repo.FindByID(ctx, id)
+	product, err := u.repo.FindByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if u.imageRepo != nil {
+		product.Images, err = u.imageRepo.ListProductImages(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return product, nil
 }
 
 func (u *catalogUsecase) ListCategories(ctx context.Context) ([]domain.Category, error) {

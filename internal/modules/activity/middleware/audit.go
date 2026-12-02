@@ -103,6 +103,7 @@ func requestActivity(c *gin.Context) (entity, action string) {
 		return "", ""
 	}
 	resource := strings.SplitN(path[index+len(adminPath):], "/", 2)[0]
+	segments := strings.Split(path[index+len(adminPath):], "/")
 	switch resource {
 	case "products", "categories", "users", "roles":
 		entity = resource
@@ -110,6 +111,13 @@ func requestActivity(c *gin.Context) (entity, action string) {
 		entity = "contact_messages"
 	default:
 		return "", ""
+	}
+
+	if entity == "products" && len(segments) >= 3 && segments[2] == "images" {
+		return entity, "UPDATE"
+	}
+	if entity == "categories" && len(segments) >= 3 && segments[2] == "image" {
+		return entity, "UPDATE"
 	}
 
 	switch {
