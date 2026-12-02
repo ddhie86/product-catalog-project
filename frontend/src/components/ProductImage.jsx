@@ -3,15 +3,40 @@ import { useEffect, useState } from 'react';
 
 const FALLBACK_LABEL = 'Gambar produk tidak tersedia';
 
+function getDriveThumbnailURL(src) {
+  const queryIndex = src.indexOf('?');
+  if (!src.startsWith('https://drive.google.com/uc?') || queryIndex === -1) return '';
+  const fileID = new URLSearchParams(src.slice(queryIndex + 1)).get('id');
+  if (!fileID) return '';
+  return `https://drive.google.com/thumbnail?id=${encodeURIComponent(fileID)}&sz=w1200`;
+}
+
 /**
  * Displays a product image and a consistent inline placeholder when the URL is
  * empty or the image cannot be loaded.
  */
 export default function ProductImage({ src, alt = 'Gambar produk', className = '', loading }) {
   const [hasError, setHasError] = useState(!src);
+  const [fallbackSrc, setFallbackSrc] = useState('');
+
+  function handleError(event) {
+    const failedSrc = event.currentTarget.currentSrc || fallbackSrc || src;
+    console.error('[ProductImage] Failed to load image', { src: failedSrc, alt });
+
+    if (!fallbackSrc) {
+      const thumbnailURL = getDriveThumbnailURL(src);
+      if (thumbnailURL) {
+        setFallbackSrc(thumbnailURL);
+        return;
+      }
+    }
+
+    setHasError(true);
+  }
 
   useEffect(() => {
     setHasError(!src);
+    setFallbackSrc('');
   }, [src]);
 
   if (!src || hasError) {
@@ -39,10 +64,11 @@ export default function ProductImage({ src, alt = 'Gambar produk', className = '
 
   return (
     <img
-      src={src}
+      src={fallbackSrc || src}
       alt={alt}
       loading={loading}
-      onError={() => setHasError(true)}
+      referrerPolicy="no-referrer"
+      onError={handleError}
       className={className}
     />
   );

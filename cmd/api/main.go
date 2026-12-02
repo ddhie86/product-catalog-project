@@ -96,8 +96,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	productImageHandler := producthttp.NewProductImageHandler(driveStorage, cfg.GoogleDrive.MaxUploadBytes)
-	catalogHandler := producthttp.NewCatalogHandler(productuc.NewCatalogUsecase(productRepo))
+	productImageUsecase := productuc.NewProductImageUsecase(productRepo, driveStorage)
+	categoryImageUsecase := productuc.NewCategoryImageUsecase(productRepo, driveStorage)
+	productImageHandler := producthttp.NewProductImageHandler(productImageUsecase, cfg.GoogleDrive.MaxUploadBytes)
+	categoryImageHandler := producthttp.NewCategoryImageHandler(categoryImageUsecase, cfg.GoogleDrive.MaxUploadBytes)
+	go productuc.NewImageCleanupWorker(productRepo, driveStorage).RunCleanup(ctx, time.Minute)
+	catalogHandler := producthttp.NewCatalogHandler(productuc.NewCatalogUsecase(productRepo, productRepo))
 	categoryHandler := producthttp.NewCategoryHandler(productuc.NewCategoryUsecase(productRepo))
 	productService := productuc.NewProductService(productRepo) // kontrak untuk modul lain
 
@@ -144,6 +148,7 @@ func run() error {
 	categoryHandler.RegisterAdminRoutes(protected, roleRepo)
 	productHandler.RegisterAdminRoutes(protected, roleRepo)
 	productImageHandler.RegisterAdminRoutes(protected, roleRepo)
+	categoryImageHandler.RegisterAdminRoutes(protected, roleRepo)
 	reportHandler.RegisterAdminRoutes(protected, roleRepo)
 	contactHandler.RegisterAdminRoutes(protected, roleRepo)
 	activityHandler.RegisterAdminRoutes(protected, roleRepo)

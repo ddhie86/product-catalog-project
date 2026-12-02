@@ -66,15 +66,19 @@ The helper prints a refresh token and project-root folder ID; save both in
 `.env` as `GOOGLE_DRIVE_REFRESH_TOKEN` and `GOOGLE_DRIVE_ROOT_FOLDER_ID`, then
 restart the API. The helper uses the `drive.file` scope and creates or reuses
 `Product Catalog Project` in My Drive. The API lazily creates
-`product-images/products` beneath that folder. OAuth credentials and refresh
+`product-images/products/{product-id}` and `product-images/categories`
+beneath that folder. OAuth credentials and refresh
 tokens must remain in `.env` or a secret manager; never put them in frontend
 variables or source control.
 
-The admin product form accepts one JPEG, PNG, or WebP image up to 5 MiB. When
-`GOOGLE_DRIVE_PUBLIC_IMAGES=true`, only the uploaded file is granted public
-reader access so the catalog can display its stable `drive.google.com` URL.
-Google Drive is not a CDN and can impose download and hotlink limits. Replacing
-or clearing a product image does not delete the previous Drive file.
+The product form supports an ordered gallery with one main image; category
+management supports one image per category. Uploads accept JPEG, PNG, or WebP
+up to 5 MiB each. The main product image URL remains mirrored to
+`products.image_url`, while product detail returns the full gallery. When
+`GOOGLE_DRIVE_PUBLIC_IMAGES=true`, only each uploaded file is granted public
+reader access. Google Drive is not a CDN and can impose download and hotlink
+limits. Replaced/deleted files are removed after the database change; failed
+cleanup is persisted in a retry queue.
 
 ## API endpoints and permissions
 
@@ -88,9 +92,13 @@ frontend is not the security boundary.
 | GET | `/api/v1/admin/permissions` | JWT |
 | GET/POST | `/api/v1/admin/products` | `products:view` / `products:create` |
 | PUT/DELETE | `/api/v1/admin/products/:id` | `products:edit` / `products:delete` |
-| POST | `/api/v1/admin/product-images` | `products:create` or `products:edit` |
+| GET/POST | `/api/v1/admin/products/:id/images` | `products:view` / `products:edit` |
+| PATCH | `/api/v1/admin/products/:id/images/:imageId/main` | `products:edit` |
+| PATCH | `/api/v1/admin/products/:id/images/reorder` | `products:edit` |
+| DELETE | `/api/v1/admin/products/:id/images/:imageId` | `products:edit` |
 | GET/POST | `/api/v1/admin/categories` | `categories:view` / `categories:create` |
 | PUT/DELETE | `/api/v1/admin/categories/:id` | `categories:edit` / `categories:delete` |
+| PUT/DELETE | `/api/v1/admin/categories/:id/image` | `categories:edit` |
 | GET/POST | `/api/v1/admin/users` | `users:view` / `users:create` |
 | PUT/DELETE | `/api/v1/admin/users/:id` | `users:edit` / `users:delete` |
 | GET | `/api/v1/admin/roles` | `roles:view` or `users:assign_roles` |

@@ -1,11 +1,9 @@
 # Google Drive Image Management — Implementation Notes
 
-> **Current implementation status:** The API and admin product form support
-> uploading one product image to personal Gmail My Drive and saving its URL in
-> the existing `products.image_url` field. The multi-image product gallery and
-> category-image flows described in the design below are not implemented yet;
-> they remain follow-up scope. This note documents the live upload setup and
-> retains the broader design requirements for that future work.
+> **Implementation status:** Product gallery and category-image management are
+> implemented. Product main-image URLs are mirrored to the legacy
+> `products.image_url` column, and product detail returns ordered gallery data.
+> Drive deletions are queued transactionally and retried asynchronously.
 
 ## Live upload setup
 
@@ -47,13 +45,16 @@ set +a
 make google-drive-auth
 ```
 
-The backend creates or reuses `product-images/products` beneath the configured
-root folder when the first upload occurs. Uploads accept JPEG, PNG, and WebP
-files up to `GOOGLE_DRIVE_MAX_UPLOAD_BYTES` (5 MiB by default). When
+The backend creates or reuses `product-images/products/{product-id}` and
+`product-images/categories` beneath the configured root folder. Uploads accept
+JPEG, PNG, and WebP files up to `GOOGLE_DRIVE_MAX_UPLOAD_BYTES` (5 MiB by
+default). When
 `GOOGLE_DRIVE_PUBLIC_IMAGES=true`, only each uploaded image is made publicly
-readable. The returned stable `drive.google.com/uc` URL is stored in
-`products.image_url`. Drive is not a CDN and may throttle downloads or hotlink
-traffic. Replacing or clearing an image URL does not delete the old Drive file.
+readable. The returned stable `drive.google.com/uc` URL is stored in the
+gallery and the main product image is mirrored to `products.image_url`. Drive
+is not a CDN and may throttle downloads or hotlink traffic. Replaced/deleted
+files are removed after the database update; failed cleanup is persisted for
+retry.
 
 If the Drive OAuth settings are empty, the service starts without Drive and the
 image-upload endpoint responds with `503 image storage is not configured`.
@@ -74,11 +75,10 @@ Implement Google Drive image management from the relevant admin entity screens:
 - **Product Category Management:** one category image per category.
 - **Shared storage provider:** one Google Drive integration used by both flows, with separate folders and entity-specific authorization.
 
-The existing runtime integration currently uploads one product image before the
-product is saved and stores its URL in `products.image_url`. It does not yet
-provide gallery ordering, per-product folders, category images, or Drive-file
-cleanup. Preserve backward compatibility while implementing those remaining
-requirements.
+Product creation is saved before queued images are uploaded. Existing product
+images remain unchanged unless an administrator explicitly uploads, reorders,
+marks main, or deletes an image. Category changes use the separate category
+image endpoint.
 
 Target storage: the owner's **personal Gmail Google Drive (My Drive)**.
 
@@ -144,7 +144,7 @@ Important repository-specific note: Product and Category are currently managed i
 
 ### Product gallery
 
-Add a `product_images` table:
+Migration `000005_drive_images` adds a `product_images` table:
 
 | Column | Type | Notes |
 |---|---|---|
@@ -169,9 +169,10 @@ Constraints and consistency:
 
 ### Category image
 
-Category currently has a simple entity and separate category permissions. For the prototype, add nullable `image_url` and `drive_file_id` fields to the category record (or a one-to-one category image table if the repository's migration conventions favor it). There is one image per category, not a gallery.
+The same migration adds nullable `image_url` and `drive_file_id` fields to the
+category record. There is one image per category, not a gallery.
 
-Add migrations with reversible up/down scripts. Inspect the actual schema and migration conventions before writing SQL.
+The migration has reversible up/down scripts.
 
 ## API design
 
@@ -183,14 +184,14 @@ All routes remain under the existing JWT-protected admin route group.
 - `GET /api/v1/admin/products/:id/images` — list gallery; permission `products:view`.
 - `PATCH /api/v1/admin/products/:id/images/:imageId/main` — set main image; permission `products:edit`.
 - `PATCH /api/v1/admin/products/:id/images/reorder` — update ordered image IDs; permission `products:edit`.
-- `DELETE /api/v1/admin/products/:id/images/:imageId` — delete image relation and then remove Drive file safely; permission `products:edit`.
+- `DELETE /api/v1/admin/products/:id/images/:imageId` — delete image relation, queue Drive cleanup transactionally, and remove the file asynchronously; permission `products:edit`.
 
 Product creation should remain independent of image upload: create the product first, then upload images using its ID. The React form may orchestrate this after the product is created. For edit, upload directly against the existing product ID.
 
 ### Category image
 
 - `PUT /api/v1/admin/categories/:id/image` — multipart upload or replace; permission `categories:edit`.
-- `DELETE /api/v1/admin/categories/:id/image` — remove category image relation and then remove Drive file safely; permission `categories:edit`.
+- `DELETE /api/v1/admin/categories/:id/image` — clear category image, queue Drive cleanup in the transaction, and remove the file asynchronously; permission `categories:edit`.
 
 Do not use a generic endpoint that allows a caller to choose an arbitrary Drive folder or entity type. Entity-specific routes make authorization and folder selection explicit.
 
@@ -286,8 +287,3 @@ Secrets must remain server-side. Add empty keys to `.env.example` and document s
 - Existing product/category create/update behavior remains backward compatible.
 - Drive configuration can be absent without preventing API startup.
 - Provider failures do not leave the database pointing at a deleted image.
-- `go test ./...`, frontend tests, and `npm run build` pass.
-
-## Suggested VS Code Copilot Agent prompt
-
-> Implement the Google Drive image management described in `docs/google-drive-image-upload.md`. First inspect the existing architecture, migrations, permissions, and tests. Use OAuth 2.0 for the personal Gmail owner's My Drive, not a Service Account. Build one shared Google Drive storage adapter behind an interface. Product Management must support a gallery with multiple images, exactly one main image, ordered thumbnails, set-main, reorder, and delete. Keep the existing `products.image_url` field synchronized with the main image for backward compatibility, and expose the ordered gallery on product detail. Category Management must support one image. Use entity-specific JWT-protected routes and existing permissions: `products:edit` and `categories:edit`. Validate actual file content, allow JPEG/PNG/WebP only, enforce a configurable 5 MiB limit, and upload only inside the configured project folders. Add reversible database migrations, safe Drive cleanup behavior, frontend controls in the respective Product and Category forms, and comprehensive tests. Never commit credentials. Run Go tests, frontend tests, and frontend build; report any checks that cannot be run rather than claiming they passed. Do not merge the PR automatically.

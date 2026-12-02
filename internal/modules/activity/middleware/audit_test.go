@@ -96,3 +96,28 @@ func TestAuditDoesNotRunBeforePermissionIsGranted(t *testing.T) {
 		t.Fatalf("unauthorized operation reached audit/data layer: %#v", repo)
 	}
 }
+
+func TestImageManagementAuditUsesEditPermission(t *testing.T) {
+	tests := []struct {
+		method     string
+		path       string
+		entity     string
+		permission string
+	}{
+		{method: http.MethodPost, path: "/api/v1/admin/products/" + uuid.NewString() + "/images", entity: "products", permission: "products:edit"},
+		{method: http.MethodDelete, path: "/api/v1/admin/products/" + uuid.NewString() + "/images/" + uuid.NewString(), entity: "products", permission: "products:edit"},
+		{method: http.MethodDelete, path: "/api/v1/admin/categories/" + uuid.NewString() + "/image", entity: "categories", permission: "categories:edit"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			context, _ := gin.CreateTestContext(httptest.NewRecorder())
+			context.Request = httptest.NewRequest(tt.method, tt.path, nil)
+			entity, action := requestActivity(context)
+			permission, ok := requiredPermission(entity, action)
+			if entity != tt.entity || action != "UPDATE" || !ok || permission != tt.permission {
+				t.Fatalf("entity=%q action=%q permission=%q", entity, action, permission)
+			}
+		})
+	}
+}

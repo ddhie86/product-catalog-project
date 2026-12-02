@@ -8,6 +8,7 @@ import { Button } from '@/components/Button.jsx';
 import { ConfirmDialog } from '@/components/ConfirmDialog.jsx';
 import { PageHeader } from '@/components/PageHeader.jsx';
 import { EmptyState, ErrorState, LoadingState } from '@/components/States.jsx';
+import ProductImage from '@/components/ProductImage.jsx';
 
 export default function AdminCategoryList() {
   const { hasPermission } = useAuth();
@@ -53,6 +54,7 @@ export default function AdminCategoryList() {
             <caption className="sr-only">Daftar kategori produk</caption>
             <thead className="border-b border-line bg-paper text-ink-soft">
               <tr>
+                <th scope="col" className="px-4 py-3 font-medium">Gambar</th>
                 <th scope="col" className="px-4 py-3 font-medium">Nama kategori</th>
                 <th scope="col" className="px-4 py-3 font-medium"><span className="sr-only">Aksi</span></th>
               </tr>
@@ -60,6 +62,9 @@ export default function AdminCategoryList() {
             <tbody className="divide-y divide-line">
               {categories.map((category) => (
                 <tr key={category.id}>
+                  <td className="px-4 py-3">
+                    <ProductImage src={category.image_url} alt="" className="h-12 w-12 rounded-md bg-paper object-cover" />
+                  </td>
                   <td className="px-4 py-3 font-medium">{category.name}</td>
                   <td className="px-4 py-3">
                     <div className="flex justify-end gap-2">

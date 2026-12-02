@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 const (
 	productImagesFolderName = "product-images"
 	productsFolderName      = "products"
+	categoriesFolderName    = "categories"
 )
 
 type driveAPI interface {
@@ -31,6 +33,7 @@ type driveAPI interface {
 	createFolder(ctx context.Context, parentID, name string) (string, error)
 	uploadFile(ctx context.Context, parentID, name, contentType string, content io.Reader) (id, storedName string, err error)
 	makePublic(ctx context.Context, fileID string) error
+	deleteFile(ctx context.Context, fileID string) error
 }
 
 type imageStorage struct {
@@ -38,8 +41,8 @@ type imageStorage struct {
 	rootFolderID string
 	publicImages bool
 
-	mu               sync.Mutex
-	productsFolderID string
+	mu      sync.Mutex
+	folders map[string]string
 }
 
 func NewGoogleDriveStorage(ctx context.Context, cfg config.GoogleDriveConfig) (domain.ProductImageStorage, error) {
@@ -62,78 +65,107 @@ func NewGoogleDriveStorage(ctx context.Context, cfg config.GoogleDriveConfig) (d
 }
 
 func newImageStorage(api driveAPI, rootFolderID string, publicImages bool) *imageStorage {
-	return &imageStorage{api: api, rootFolderID: rootFolderID, publicImages: publicImages}
+	return &imageStorage{
+		api:          api,
+		rootFolderID: rootFolderID,
+		publicImages: publicImages,
+		folders:      make(map[string]string),
+	}
 }
 
-func (s *imageStorage) Upload(ctx context.Context, content io.Reader, contentType, extension string) (domain.ProductImageUploadResult, error) {
+func (s *imageStorage) UploadProductImage(ctx context.Context, productID uuid.UUID, content io.Reader, contentType, extension string) (domain.ProductImageUploadResult, error) {
+	productsFolder, err := s.getOrCreateFolder(ctx, s.rootFolderID, productImagesFolderName)
+	if err != nil {
+		return domain.ProductImageUploadResult{}, err
+	}
+	productsFolder, err = s.getOrCreateFolder(ctx, productsFolder, productsFolderName)
+	if err != nil {
+		return domain.ProductImageUploadResult{}, err
+	}
+	folderID, err := s.getOrCreateFolder(ctx, productsFolder, productID.String())
+	if err != nil {
+		return domain.ProductImageUploadResult{}, err
+	}
+	return s.upload(ctx, folderID, uuid.NewString()+extension, content, contentType, extension)
+}
+
+func (s *imageStorage) UploadCategoryImage(ctx context.Context, categoryID uuid.UUID, content io.Reader, contentType, extension string) (domain.ProductImageUploadResult, error) {
+	imageFolder, err := s.getOrCreateFolder(ctx, s.rootFolderID, productImagesFolderName)
+	if err != nil {
+		return domain.ProductImageUploadResult{}, err
+	}
+	folderID, err := s.getOrCreateFolder(ctx, imageFolder, categoriesFolderName)
+	if err != nil {
+		return domain.ProductImageUploadResult{}, err
+	}
+	return s.upload(ctx, folderID, categoryID.String()+"-"+uuid.NewString()+extension, content, contentType, extension)
+}
+
+func (s *imageStorage) upload(ctx context.Context, folderID, name string, content io.Reader, contentType, extension string) (domain.ProductImageUploadResult, error) {
 	expectedType, ok := imageTypeForExtension(extension)
 	if !ok || expectedType != contentType {
-		return domain.ProductImageUploadResult{}, errors.New("unsupported product image type")
+		return domain.ProductImageUploadResult{}, errors.New("unsupported image type")
 	}
-	folderID, err := s.getProductsFolder(ctx)
-	if err != nil {
-		return domain.ProductImageUploadResult{}, fmt.Errorf("resolve product image folder: %w", err)
-	}
-
-	name := uuid.NewString() + extension
 	fileID, storedName, err := s.api.uploadFile(ctx, folderID, name, contentType, content)
 	if err != nil {
-		return domain.ProductImageUploadResult{}, fmt.Errorf("upload product image: %w", err)
+		return domain.ProductImageUploadResult{}, fmt.Errorf("upload image: %w", err)
 	}
 	if fileID == "" {
 		return domain.ProductImageUploadResult{}, errors.New("Google Drive returned an empty file ID")
 	}
+	result := domain.ProductImageUploadResult{
+		ImageURL: driveImageURL(fileID),
+		FileID:   fileID,
+		Name:     storedName,
+	}
+	if result.Name == "" {
+		result.Name = name
+	}
 	if s.publicImages {
 		if err := s.api.makePublic(ctx, fileID); err != nil {
-			return domain.ProductImageUploadResult{}, fmt.Errorf("make product image public: %w", err)
+			_ = s.api.deleteFile(ctx, fileID)
+			return result, fmt.Errorf("make image public: %w", err)
 		}
 	}
-	if storedName == "" {
-		storedName = name
+	return result, nil
+}
+
+func (s *imageStorage) Delete(ctx context.Context, fileID string) error {
+	if strings.TrimSpace(fileID) == "" {
+		return errors.New("empty Google Drive file ID")
 	}
-	imageURL := "https://drive.google.com/uc?" + url.Values{
+	return s.api.deleteFile(ctx, fileID)
+}
+
+func (s *imageStorage) getOrCreateFolder(ctx context.Context, parentID, name string) (string, error) {
+	cacheKey := parentID + "/" + name
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id := s.folders[cacheKey]; id != "" {
+		return id, nil
+	}
+	id, err := s.api.findFolder(ctx, parentID, name)
+	if err != nil {
+		return "", fmt.Errorf("find Drive folder: %w", err)
+	}
+	if id == "" {
+		id, err = s.api.createFolder(ctx, parentID, name)
+		if err != nil {
+			return "", fmt.Errorf("create Drive folder: %w", err)
+		}
+	}
+	if id == "" {
+		return "", errors.New("Google Drive returned an empty folder ID")
+	}
+	s.folders[cacheKey] = id
+	return id, nil
+}
+
+func driveImageURL(fileID string) string {
+	return "https://drive.google.com/uc?" + url.Values{
 		"export": {"view"},
 		"id":     {fileID},
 	}.Encode()
-	return domain.ProductImageUploadResult{ImageURL: imageURL, FileID: fileID, Name: storedName}, nil
-}
-
-func (s *imageStorage) getProductsFolder(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.productsFolderID != "" {
-		return s.productsFolderID, nil
-	}
-	imageFolderID, err := s.findOrCreateFolder(ctx, s.rootFolderID, productImagesFolderName)
-	if err != nil {
-		return "", err
-	}
-	folderID, err := s.findOrCreateFolder(ctx, imageFolderID, productsFolderName)
-	if err != nil {
-		return "", err
-	}
-	if folderID == "" {
-		return "", errors.New("Google Drive returned an empty products folder ID")
-	}
-	s.productsFolderID = folderID
-	return folderID, nil
-}
-
-func (s *imageStorage) findOrCreateFolder(ctx context.Context, parentID, name string) (string, error) {
-	folderID, err := s.api.findFolder(ctx, parentID, name)
-	if err != nil {
-		return "", err
-	}
-	if folderID == "" {
-		folderID, err = s.api.createFolder(ctx, parentID, name)
-		if err != nil {
-			return "", err
-		}
-	}
-	if folderID == "" {
-		return "", errors.New("Google Drive returned an empty folder ID")
-	}
-	return folderID, nil
 }
 
 type googleDriveAPI struct {
@@ -150,7 +182,7 @@ func (a *googleDriveAPI) findFolder(ctx context.Context, parentID, name string) 
 	files, err := a.service.Files.List().
 		Q(query).
 		Spaces("drive").
-		PageSize(100).
+		PageSize(1).
 		Fields("files(id,name)").
 		Context(ctx).
 		Do()
@@ -192,6 +224,15 @@ func (a *googleDriveAPI) makePublic(ctx context.Context, fileID string) error {
 		Type: "anyone",
 		Role: "reader",
 	}).Fields("id").Context(ctx).Do()
+	return err
+}
+
+func (a *googleDriveAPI) deleteFile(ctx context.Context, fileID string) error {
+	err := a.service.Files.Delete(fileID).Context(ctx).Do()
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound {
+		return nil
+	}
 	return err
 }
 

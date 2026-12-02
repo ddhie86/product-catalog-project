@@ -4,7 +4,6 @@ package http
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"mime/multipart"
@@ -22,19 +21,42 @@ import (
 	"github.com/dedysetiawan/product-catalog-project/pkg/token"
 )
 
-type fakeProductImageStorage struct {
-	result      domain.ProductImageUploadResult
-	err         error
-	content     []byte
-	contentType string
-	calls       int
+type fakeProductImageUsecase struct {
+	images       []domain.ProductImage
+	uploadResult *domain.ProductImage
+	err          error
+	uploadCalls  int
+	productID    uuid.UUID
 }
 
-func (s *fakeProductImageStorage) Upload(_ context.Context, content io.Reader, contentType, _ string) (domain.ProductImageUploadResult, error) {
-	s.calls++
-	s.contentType = contentType
-	s.content, _ = io.ReadAll(content)
-	return s.result, s.err
+func (u *fakeProductImageUsecase) ListProductImages(context.Context, uuid.UUID) ([]domain.ProductImage, error) {
+	return u.images, u.err
+}
+func (u *fakeProductImageUsecase) UploadProductImage(_ context.Context, productID uuid.UUID, _ io.Reader, _, _ string) (*domain.ProductImage, error) {
+	u.uploadCalls++
+	u.productID = productID
+	return u.uploadResult, u.err
+}
+func (u *fakeProductImageUsecase) SetProductImageMain(context.Context, uuid.UUID, uuid.UUID) error {
+	return u.err
+}
+func (u *fakeProductImageUsecase) ReorderProductImages(context.Context, uuid.UUID, []uuid.UUID) error {
+	return u.err
+}
+func (u *fakeProductImageUsecase) DeleteProductImage(context.Context, uuid.UUID, uuid.UUID) error {
+	return u.err
+}
+
+type fakeCategoryImageUsecase struct {
+	result *domain.ProductImageUploadResult
+	err    error
+}
+
+func (u *fakeCategoryImageUsecase) UploadCategoryImage(context.Context, uuid.UUID, io.Reader, string, string) (*domain.ProductImageUploadResult, error) {
+	return u.result, u.err
+}
+func (u *fakeCategoryImageUsecase) DeleteCategoryImage(context.Context, uuid.UUID) error {
+	return u.err
 }
 
 type imagePermissionChecker map[string]bool
@@ -43,108 +65,58 @@ func (p imagePermissionChecker) HasPermission(_ context.Context, _ uuid.UUID, pe
 	return p[permission], nil
 }
 
-func TestProductImageUploadReturnsServiceUnavailableWhenStorageIsNotConfigured(t *testing.T) {
-	recorder, context := newUploadContext(t, "image.png", []byte("\x89PNG\r\n\x1a\n"))
-	NewProductImageHandler(nil, 5<<20).Upload(context)
-	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "image storage is not configured") {
-		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
+func TestProductImageUploadValidatesAndUsesProductID(t *testing.T) {
+	productID := uuid.New()
+	usecase := &fakeProductImageUsecase{uploadResult: &domain.ProductImage{ID: uuid.New(), ProductID: productID, ImageURL: "https://drive.google.com/image"}}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Params = gin.Params{{Key: "id", Value: productID.String()}}
+	context.Request = multipartUploadRequest(t, "/products/"+productID.String()+"/images", "image.jfif", []byte("\xff\xd8\xffjpeg-data"))
+
+	NewProductImageHandler(usecase, 5<<20).Upload(context)
+	if recorder.Code != http.StatusCreated || usecase.uploadCalls != 1 || usecase.productID != productID {
+		t.Fatalf("status=%d calls=%d productID=%s body=%s", recorder.Code, usecase.uploadCalls, usecase.productID, recorder.Body.String())
 	}
 }
 
-func TestProductImageUploadRejectsOversizedFile(t *testing.T) {
-	storage := &fakeProductImageStorage{}
-	recorder, context := newUploadContext(t, "image.png", []byte("\x89PNG\r\n\x1a\nx"))
-	NewProductImageHandler(storage, 8).Upload(context)
-	if recorder.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusRequestEntityTooLarge)
-	}
-	if storage.calls != 0 {
-		t.Fatal("oversized image reached storage")
-	}
-}
-
-func TestProductImageUploadRejectsInvalidContentAndExtension(t *testing.T) {
+func TestProductImageUploadRejectsOversizeAndInvalidContent(t *testing.T) {
 	tests := []struct {
 		name     string
 		filename string
 		content  []byte
+		maxBytes int64
+		status   int
 	}{
-		{name: "unsupported format", filename: "image.svg", content: []byte("<svg/>")},
-		{name: "mismatched extension", filename: "image.jpg", content: []byte("\x89PNG\r\n\x1a\n")},
+		{name: "oversized", filename: "image.png", content: []byte("\x89PNG\r\n\x1a\nx"), maxBytes: 8, status: http.StatusRequestEntityTooLarge},
+		{name: "unsupported format", filename: "image.svg", content: []byte("<svg/>"), maxBytes: 5 << 20, status: http.StatusUnsupportedMediaType},
+		{name: "extension mismatch", filename: "image.jpg", content: []byte("\x89PNG\r\n\x1a\n"), maxBytes: 5 << 20, status: http.StatusUnsupportedMediaType},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			storage := &fakeProductImageStorage{}
-			recorder, context := newUploadContext(t, tt.filename, tt.content)
-			NewProductImageHandler(storage, 5<<20).Upload(context)
-			if recorder.Code != http.StatusUnsupportedMediaType {
-				t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusUnsupportedMediaType, recorder.Body.String())
-			}
-			if storage.calls != 0 {
-				t.Fatal("invalid image reached storage")
+			usecase := &fakeProductImageUsecase{}
+			recorder := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(recorder)
+			context.Params = gin.Params{{Key: "id", Value: uuid.NewString()}}
+			context.Request = multipartUploadRequest(t, "/products/id/images", tt.filename, tt.content)
+			NewProductImageHandler(usecase, tt.maxBytes).Upload(context)
+			if recorder.Code != tt.status || usecase.uploadCalls != 0 {
+				t.Fatalf("status=%d calls=%d body=%s", recorder.Code, usecase.uploadCalls, recorder.Body.String())
 			}
 		})
 	}
 }
 
-func TestProductImageUploadSuccessUsesDetectedImageType(t *testing.T) {
-	png := []byte("\x89PNG\r\n\x1a\nimage-data")
-	storage := &fakeProductImageStorage{
-		result: domain.ProductImageUploadResult{
-			ImageURL: "https://drive.google.com/uc?export=view&id=file-id",
-			FileID:   "file-id",
-			Name:     "safe-name.png",
-		},
-	}
-	recorder, context := newUploadContext(t, "client-name.png", png)
-	NewProductImageHandler(storage, 5<<20).Upload(context)
-
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusCreated, recorder.Body.String())
-	}
-	if storage.calls != 1 || storage.contentType != "image/png" || !bytes.Equal(storage.content, png) {
-		t.Fatalf("storage upload = %#v", storage)
-	}
-	var response struct {
-		Data domain.ProductImageUploadResult `json:"data"`
-	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if response.Data.ImageURL != "https://drive.google.com/uc?export=view&id=file-id" {
-		t.Fatalf("response = %s", recorder.Body.String())
-	}
-}
-
-func TestProductImageUploadSanitizesStorageErrors(t *testing.T) {
-	storage := &fakeProductImageStorage{err: errors.New("private provider response")}
-	recorder, context := newUploadContext(t, "image.png", []byte("\x89PNG\r\n\x1a\n"))
-	NewProductImageHandler(storage, 5<<20).Upload(context)
-	if recorder.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
-	}
-	if strings.Contains(recorder.Body.String(), "private provider response") {
-		t.Fatalf("provider error leaked: %s", recorder.Body.String())
-	}
-}
-
-func TestProductImageRouteRequiresJWTAndEitherProductPermission(t *testing.T) {
+func TestProductImageRouteRequiresJWTAndProductsEdit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	manager := token.NewManager("test-secret-with-more-than-16-characters", time.Hour)
-	adminID := uuid.New()
-	storage := &fakeProductImageStorage{
-		result: domain.ProductImageUploadResult{
-			ImageURL: "https://drive.google.com/uc?export=view&id=file-id",
-			FileID:   "file-id",
-			Name:     "safe-name.png",
-		},
-	}
-	checker := imagePermissionChecker{"products:edit": true}
+	adminID, productID := uuid.New(), uuid.New()
+	usecase := &fakeProductImageUsecase{uploadResult: &domain.ProductImage{ID: uuid.New(), ProductID: productID, ImageURL: "https://drive.google.com/image"}}
+	checker := imagePermissionChecker{"products:view": true}
 	router := gin.New()
 	admin := router.Group("/api/v1/admin", middleware.JWTAuth(manager, activeAdminVerifier{adminID: true}))
-	NewProductImageHandler(storage, 5<<20).RegisterAdminRoutes(admin, checker)
+	NewProductImageHandler(usecase, 5<<20).RegisterAdminRoutes(admin, checker)
 
-	unauthenticated := multipartUploadRequest(t, "image.png", []byte("\x89PNG\r\n\x1a\n"))
+	unauthenticated := multipartUploadRequest(t, "/api/v1/admin/products/"+productID.String()+"/images", "image.png", []byte("\x89PNG\r\n\x1a\n"))
 	unauthenticatedRecorder := httptest.NewRecorder()
 	router.ServeHTTP(unauthenticatedRecorder, unauthenticated)
 	if unauthenticatedRecorder.Code != http.StatusUnauthorized {
@@ -156,8 +128,7 @@ func TestProductImageRouteRequiresJWTAndEitherProductPermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	checker["products:edit"] = false
-	checker["products:create"] = false
-	forbidden := multipartUploadRequest(t, "image.png", []byte("\x89PNG\r\n\x1a\n"))
+	forbidden := multipartUploadRequest(t, "/api/v1/admin/products/"+productID.String()+"/images", "image.png", []byte("\x89PNG\r\n\x1a\n"))
 	forbidden.Header.Set("Authorization", "Bearer "+jwt)
 	forbiddenRecorder := httptest.NewRecorder()
 	router.ServeHTTP(forbiddenRecorder, forbidden)
@@ -166,7 +137,7 @@ func TestProductImageRouteRequiresJWTAndEitherProductPermission(t *testing.T) {
 	}
 
 	checker["products:edit"] = true
-	authorized := multipartUploadRequest(t, "image.png", []byte("\x89PNG\r\n\x1a\n"))
+	authorized := multipartUploadRequest(t, "/api/v1/admin/products/"+productID.String()+"/images", "image.png", []byte("\x89PNG\r\n\x1a\n"))
 	authorized.Header.Set("Authorization", "Bearer "+jwt)
 	authorizedRecorder := httptest.NewRecorder()
 	router.ServeHTTP(authorizedRecorder, authorized)
@@ -175,16 +146,43 @@ func TestProductImageRouteRequiresJWTAndEitherProductPermission(t *testing.T) {
 	}
 }
 
-func newUploadContext(t *testing.T, filename string, content []byte) (*httptest.ResponseRecorder, *gin.Context) {
-	t.Helper()
+func TestCategoryImageRouteRequiresCategoryEdit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	manager := token.NewManager("test-secret-with-more-than-16-characters", time.Hour)
+	adminID, categoryID := uuid.New(), uuid.New()
+	usecase := &fakeCategoryImageUsecase{result: &domain.ProductImageUploadResult{CategoryID: categoryID, ImageURL: "https://drive.google.com/image"}}
+	checker := imagePermissionChecker{"categories:view": true}
+	router := gin.New()
+	admin := router.Group("/api/v1/admin", middleware.JWTAuth(manager, activeAdminVerifier{adminID: true}))
+	NewCategoryImageHandler(usecase, 5<<20).RegisterAdminRoutes(admin, checker)
+	jwt, _, err := manager.Generate(adminID.String(), "admin@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := multipartUploadRequest(t, "/api/v1/admin/categories/"+categoryID.String()+"/image", "image.png", []byte("\x89PNG\r\n\x1a\n"))
+	request.Method = http.MethodPut
+	request.Header.Set("Authorization", "Bearer "+jwt)
 	recorder := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(recorder)
-	context.Request = multipartUploadRequest(t, filename, content)
-	return recorder, context
+	router.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("categories:view must not allow replacing image: %d %s", recorder.Code, recorder.Body.String())
+	}
 }
 
-func multipartUploadRequest(t *testing.T, filename string, content []byte) *http.Request {
+func TestUploadUsecaseErrorsAreNotExposedByHandler(t *testing.T) {
+	usecase := &fakeProductImageUsecase{err: errors.New("private provider details")}
+	productID := uuid.New()
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Params = gin.Params{{Key: "id", Value: productID.String()}}
+	context.Request = multipartUploadRequest(t, "/products/"+productID.String()+"/images", "image.png", []byte("\x89PNG\r\n\x1a\n"))
+	NewProductImageHandler(usecase, 5<<20).Upload(context)
+	if recorder.Code != http.StatusInternalServerError || strings.Contains(recorder.Body.String(), "private provider details") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func multipartUploadRequest(t *testing.T, path, filename string, content []byte) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -198,7 +196,7 @@ func multipartUploadRequest(t *testing.T, filename string, content []byte) *http
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/product-images", &body)
+	request := httptest.NewRequest(http.MethodPost, path, &body)
 	request.Header.Set("Content-Type", writer.FormDataContentType())
 	return request
 }

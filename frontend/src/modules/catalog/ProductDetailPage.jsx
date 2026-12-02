@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Dedy Setiawan. All rights reserved.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { fetchProductById } from './services/catalogApi';
@@ -13,11 +13,14 @@ export default function ProductDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [qty, setQty] = useState(1);
+  const [selectedImage, setSelectedImage] = useState('');
 
   const { data: product, isPending, isError, error, refetch } = useQuery({
     queryKey: ['product', id],
     queryFn: () => fetchProductById(id),
   });
+
+  useEffect(() => setSelectedImage(''), [id]);
 
   if (isPending) return <LoadingState label="Memuat produk" />;
   if (isError && error.status === 404) {
@@ -33,6 +36,8 @@ export default function ProductDetailPage() {
 
   const outOfStock = product.stock <= 0;
   const safeQty = Math.min(Math.max(1, qty), Math.max(product.stock, 1));
+  const images = product.images ?? [];
+  const displayedImage = selectedImage || product.image_url;
 
   return (
     <article className="space-y-7">
@@ -45,8 +50,24 @@ export default function ProductDetailPage() {
       <div className="grid gap-8 lg:grid-cols-2 lg:gap-14">
         <div className="overflow-hidden rounded-3xl bg-paper">
           <div className="aspect-square">
-            <ProductImage src={product.image_url} alt={product.name} className="h-full w-full object-cover" />
+            <ProductImage src={displayedImage} alt={product.name} className="h-full w-full object-cover" />
           </div>
+          {images.length > 1 && (
+            <div aria-label="Galeri gambar produk" className="flex gap-2 overflow-x-auto p-3">
+              {images.map((image, index) => (
+                <button
+                  type="button"
+                  key={image.id}
+                  aria-label={`Tampilkan gambar ${index + 1}`}
+                  aria-pressed={displayedImage === image.image_url}
+                  onClick={() => setSelectedImage(image.image_url)}
+                  className={`shrink-0 rounded-lg border-2 ${displayedImage === image.image_url ? 'border-brand' : 'border-transparent'}`}
+                >
+                  <ProductImage src={image.image_url} alt="" className="h-16 w-16 rounded-md object-cover" />
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col py-1 sm:py-3">

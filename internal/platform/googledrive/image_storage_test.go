@@ -19,8 +19,10 @@ type fakeDriveAPI struct {
 	uploadNames  []string
 	uploadedData [][]byte
 	publicIDs    []string
+	deletedIDs   []string
 	uploadErr    error
 	publicErr    error
+	deleteErr    error
 }
 
 func (a *fakeDriveAPI) findFolder(_ context.Context, parentID, name string) (string, error) {
@@ -54,22 +56,35 @@ func (a *fakeDriveAPI) makePublic(_ context.Context, fileID string) error {
 	return a.publicErr
 }
 
-func TestUploadCreatesScopedFoldersOnceAndMakesImagePublic(t *testing.T) {
+func (a *fakeDriveAPI) deleteFile(_ context.Context, fileID string) error {
+	a.deletedIDs = append(a.deletedIDs, fileID)
+	return a.deleteErr
+}
+
+func TestUploadProductCreatesScopedFoldersOnceAndMakesImagePublic(t *testing.T) {
 	api := &fakeDriveAPI{folders: make(map[string]string)}
 	storage := newImageStorage(api, "project-root-id", true)
+	productID := uuid.New()
 	content := []byte("png bytes")
 
-	result, err := storage.Upload(context.Background(), bytes.NewReader(content), "image/png", ".png")
+	result, err := storage.UploadProductImage(context.Background(), productID, bytes.NewReader(content), "image/png", ".png")
 	if err != nil {
-		t.Fatalf("Upload() error = %v", err)
+		t.Fatalf("UploadProductImage() error = %v", err)
 	}
 	if result.ImageURL != "https://drive.google.com/uc?export=view&id=file-id" || result.FileID != "file-id" {
 		t.Fatalf("result = %#v", result)
 	}
-	if len(api.created) != 2 || api.created[0] != "product-images" || api.created[1] != "products" {
+	wantFolders := []string{"product-images", "products", productID.String()}
+	if len(api.created) != len(wantFolders) {
 		t.Fatalf("created folders = %v", api.created)
 	}
-	if api.parents[0] != "project-root-id" || api.parents[1] != "folder-product-images" || api.parents[2] != "folder-products" {
+	for i := range wantFolders {
+		if api.created[i] != wantFolders[i] {
+			t.Fatalf("created folders = %v", api.created)
+		}
+	}
+	if api.parents[0] != "project-root-id" || api.parents[1] != "folder-product-images" ||
+		api.parents[2] != "folder-products" || api.parents[3] != "folder-"+productID.String() {
 		t.Fatalf("Drive parent folders = %v", api.parents)
 	}
 	if _, err := uuid.Parse(strings.TrimSuffix(api.uploadNames[0], ".png")); err != nil {
@@ -78,36 +93,59 @@ func TestUploadCreatesScopedFoldersOnceAndMakesImagePublic(t *testing.T) {
 	if string(api.uploadedData[0]) != string(content) || len(api.publicIDs) != 1 || api.publicIDs[0] != "file-id" {
 		t.Fatalf("upload/public state = %#v", api)
 	}
-
-	if _, err := storage.Upload(context.Background(), bytes.NewReader(content), "image/png", ".png"); err != nil {
-		t.Fatalf("second Upload() error = %v", err)
+	if _, err := storage.UploadProductImage(context.Background(), productID, bytes.NewReader(content), "image/png", ".png"); err != nil {
+		t.Fatalf("second upload error = %v", err)
 	}
-	if len(api.created) != 2 {
+	if len(api.created) != len(wantFolders) {
 		t.Fatalf("folder IDs were not cached: %v", api.created)
 	}
 }
 
-func TestUploadReturnsDriveErrorsWithoutCreatingSuccessResult(t *testing.T) {
-	api := &fakeDriveAPI{folders: make(map[string]string), uploadErr: errors.New("provider response with sensitive details")}
+func TestUploadCategoryUsesCategoryFolderAndSafeFilename(t *testing.T) {
+	api := &fakeDriveAPI{folders: make(map[string]string)}
 	storage := newImageStorage(api, "project-root-id", false)
-
-	result, err := storage.Upload(context.Background(), bytes.NewReader([]byte("image")), "image/png", ".png")
-	if err == nil {
-		t.Fatal("Upload() expected Drive API error")
+	categoryID := uuid.New()
+	result, err := storage.UploadCategoryImage(context.Background(), categoryID, bytes.NewReader([]byte("webp")), "image/webp", ".webp")
+	if err != nil {
+		t.Fatalf("UploadCategoryImage() error = %v", err)
 	}
-	if result.ImageURL != "" || result.FileID != "" || result.Name != "" {
-		t.Fatalf("failed upload returned success result: %#v", result)
+	if result.ImageURL == "" || len(api.created) != 2 || api.created[1] != categoriesFolderName {
+		t.Fatalf("category upload state = result %#v folders %v", result, api.created)
+	}
+	if !strings.HasPrefix(api.uploadNames[0], categoryID.String()+"-") || !strings.HasSuffix(api.uploadNames[0], ".webp") {
+		t.Fatalf("category filename = %q", api.uploadNames[0])
 	}
 }
 
-func TestUploadDoesNotGrantPublicAccessWhenDisabled(t *testing.T) {
+func TestUploadErrorsDoNotReturnSuccessAndPublicFailureAttemptsDelete(t *testing.T) {
+	t.Run("upload error", func(t *testing.T) {
+		api := &fakeDriveAPI{folders: make(map[string]string), uploadErr: errors.New("private provider response")}
+		storage := newImageStorage(api, "project-root-id", false)
+		result, err := storage.UploadProductImage(context.Background(), uuid.New(), bytes.NewReader([]byte("image")), "image/png", ".png")
+		if err == nil || result.FileID != "" || result.ImageURL != "" {
+			t.Fatalf("result=%#v error=%v", result, err)
+		}
+	})
+	t.Run("public permission failure", func(t *testing.T) {
+		api := &fakeDriveAPI{folders: make(map[string]string), publicErr: errors.New("sharing disabled")}
+		storage := newImageStorage(api, "project-root-id", true)
+		result, err := storage.UploadCategoryImage(context.Background(), uuid.New(), bytes.NewReader([]byte("image")), "image/png", ".png")
+		if err == nil || result.FileID != "file-id" || len(api.deletedIDs) != 1 {
+			t.Fatalf("result=%#v error=%v deleted=%v", result, err, api.deletedIDs)
+		}
+	})
+}
+
+func TestDeleteUsesDriveFileID(t *testing.T) {
 	api := &fakeDriveAPI{folders: make(map[string]string)}
 	storage := newImageStorage(api, "project-root-id", false)
-
-	if _, err := storage.Upload(context.Background(), bytes.NewReader([]byte("image")), "image/jpeg", ".jpg"); err != nil {
-		t.Fatalf("Upload() error = %v", err)
+	if err := storage.Delete(context.Background(), "drive-file-id"); err != nil {
+		t.Fatal(err)
 	}
-	if len(api.publicIDs) != 0 {
-		t.Fatalf("unexpected public permissions: %v", api.publicIDs)
+	if len(api.deletedIDs) != 1 || api.deletedIDs[0] != "drive-file-id" {
+		t.Fatalf("deleted files = %v", api.deletedIDs)
+	}
+	if err := storage.Delete(context.Background(), ""); err == nil {
+		t.Fatal("expected empty file ID to be rejected")
 	}
 }

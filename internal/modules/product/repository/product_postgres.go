@@ -57,7 +57,9 @@ func (r *PostgresProductRepository) Create(ctx context.Context, p *domain.Produc
 
 func (r *PostgresProductRepository) Update(ctx context.Context, p *domain.Product) error {
 	const q = `UPDATE products
-		SET name=$2, description=$3, price=$4, stock=$5, category_id=$6, image_url=$7, updated_at=now()
+		SET name=$2, description=$3, price=$4, stock=$5, category_id=$6,
+		    image_url=COALESCE((SELECT image_url FROM product_images WHERE product_id=$1 AND is_main), $7),
+		    updated_at=now()
 		WHERE id=$1 AND deleted_at IS NULL RETURNING updated_at`
 	err := r.db.QueryRow(ctx, q, p.ID, p.Name, p.Description, p.Price, p.Stock, p.CategoryID, p.ImageURL).
 		Scan(&p.UpdatedAt)
@@ -68,15 +70,47 @@ func (r *PostgresProductRepository) Update(ctx context.Context, p *domain.Produc
 }
 
 func (r *PostgresProductRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	tag, err := r.db.Exec(ctx,
-		`UPDATE products SET deleted_at=now(), updated_at=now() WHERE id=$1 AND deleted_at IS NULL`, id)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx)
+	var productID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM products WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, id).Scan(&productID); errors.Is(err, pgx.ErrNoRows) {
 		return apperror.NotFound("product not found")
+	} else if err != nil {
+		return err
 	}
-	return nil
+	rows, err := tx.Query(ctx, `SELECT drive_file_id FROM product_images WHERE product_id=$1`, id)
+	if err != nil {
+		return err
+	}
+	var fileIDs []string
+	for rows.Next() {
+		var fileID string
+		if err := rows.Scan(&fileID); err != nil {
+			rows.Close()
+			return err
+		}
+		fileIDs = append(fileIDs, fileID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, fileID := range fileIDs {
+		if err := queueCleanupTx(ctx, tx, fileID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM product_images WHERE product_id=$1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE products SET deleted_at=now(), image_url='', updated_at=now() WHERE id=$1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresProductRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.Product, error) {
@@ -158,7 +192,7 @@ func (r *PostgresProductRepository) CategoryExists(ctx context.Context, id uuid.
 }
 
 func (r *PostgresProductRepository) ListCategories(ctx context.Context) ([]domain.Category, error) {
-	rows, err := r.db.Query(ctx, `SELECT id, name FROM categories ORDER BY name`)
+	rows, err := r.db.Query(ctx, `SELECT id, name, COALESCE(image_url, ''), COALESCE(drive_file_id, '') FROM categories ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +200,7 @@ func (r *PostgresProductRepository) ListCategories(ctx context.Context) ([]domai
 	items := []domain.Category{}
 	for rows.Next() {
 		var c domain.Category
-		if err := rows.Scan(&c.ID, &c.Name); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.ImageURL, &c.DriveFileID); err != nil {
 			return nil, err
 		}
 		items = append(items, c)
@@ -176,17 +210,17 @@ func (r *PostgresProductRepository) ListCategories(ctx context.Context) ([]domai
 
 func (r *PostgresProductRepository) CreateCategory(ctx context.Context, category *domain.Category) error {
 	err := r.db.QueryRow(ctx,
-		`INSERT INTO categories (id, name) VALUES ($1, $2) RETURNING id, name`,
+		`INSERT INTO categories (id, name) VALUES ($1, $2) RETURNING id, name, COALESCE(image_url, ''), COALESCE(drive_file_id, '')`,
 		category.ID, category.Name,
-	).Scan(&category.ID, &category.Name)
+	).Scan(&category.ID, &category.Name, &category.ImageURL, &category.DriveFileID)
 	return categoryConflict(err)
 }
 
 func (r *PostgresProductRepository) UpdateCategory(ctx context.Context, category *domain.Category) error {
 	err := r.db.QueryRow(ctx,
-		`UPDATE categories SET name=$2 WHERE id=$1 RETURNING id, name`,
+		`UPDATE categories SET name=$2 WHERE id=$1 RETURNING id, name, COALESCE(image_url, ''), COALESCE(drive_file_id, '')`,
 		category.ID, category.Name,
-	).Scan(&category.ID, &category.Name)
+	).Scan(&category.ID, &category.Name, &category.ImageURL, &category.DriveFileID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return apperror.NotFound("category not found")
 	}
@@ -194,18 +228,32 @@ func (r *PostgresProductRepository) UpdateCategory(ctx context.Context, category
 }
 
 func (r *PostgresProductRepository) DeleteCategory(ctx context.Context, id uuid.UUID) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM categories WHERE id=$1`, id)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var fileID string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(drive_file_id, '') FROM categories WHERE id=$1 FOR UPDATE`, id).Scan(&fileID); errors.Is(err, pgx.ErrNoRows) {
+		return apperror.NotFound("category not found")
+	} else if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return apperror.Conflict("category is assigned to one or more products")
 		}
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return apperror.NotFound("category not found")
+	if _, err := tx.Exec(ctx, `DELETE FROM categories WHERE id=$1`, id); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return apperror.Conflict("category is assigned to one or more products")
+		}
+		return err
 	}
-	return nil
+	if err := queueCleanupTx(ctx, tx, fileID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func categoryConflict(err error) error {
